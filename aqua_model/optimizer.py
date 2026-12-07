@@ -159,10 +159,42 @@ def optimize(inp: OptimizeInput, overrides: dict | None = None) -> OptimizeResul
     if overrides:
         validate_overrides(overrides)
 
+    # Filter crops to those whose temperature band covers the design temperature.
+    # This prevents recommending crops outside their viable range (issue #259).
+    filtered_crops = []
+    filtered_out = []
+    for cname in inp.crop_palette:
+        crop = get_crop(cname)
+        if crop.temp_min_c <= inp.temperature_c <= crop.temp_max_c:
+            filtered_crops.append(cname)
+        else:
+            filtered_out.append(cname)
+
+    if not filtered_crops:
+        # No crops grow at this temperature. Return an honest empty result.
+        return OptimizeResult(
+            objective=inp.objective,
+            best=None,
+            ranked=[],
+            searched=0,
+            feasible_count=0,
+            baseline=None,
+            improvement_vs_baseline_pct=None,
+            not_modeled=list(_NOT_MODELED),
+            assumptions=[
+                f"No crop in the palette grows at {inp.temperature_c} °C. "
+                f"Filtered out: {', '.join(sorted(filtered_out))}.",
+                "Temperature bands are literature ranges; crops near the edge may still produce but at reduced rates.",
+            ],
+        )
+
+    # Use the filtered palette for enumeration.
+    crop_palette = tuple(filtered_crops)
+
     # Search the quarter-grid PLUS the exact even-split, so the optimizer provably can
     # never score below the naive baseline (best >= baseline by construction).
-    even = {c: 1.0 / len(inp.crop_palette) for c in inp.crop_palette}
-    allocs = list(_allocations(tuple(inp.crop_palette)))
+    even = {c: 1.0 / len(crop_palette) for c in crop_palette}
+    allocs = list(_allocations(crop_palette))
     if not any(a == even for a in allocs):
         allocs.append(even)
 
@@ -175,7 +207,7 @@ def optimize(inp: OptimizeInput, overrides: dict | None = None) -> OptimizeResul
     ranked = sorted(feasible, key=lambda c: c.score, reverse=True)
     best = ranked[0] if ranked else None
 
-    # Naive baseline: even split across the whole crop palette, using the best design's fish
+    # Naive baseline: even split across the (filtered) crop palette, using the best design's fish
     # (or the first species if nothing is feasible). This is what the optimizer must beat.
     baseline_fish = best.fish_species if best else inp.fish_palette[0]
     baseline = _evaluate(baseline_fish, even, inp, overrides)
@@ -183,6 +215,18 @@ def optimize(inp: OptimizeInput, overrides: dict | None = None) -> OptimizeResul
     improvement = None
     if best and baseline.score > 0:
         improvement = round((best.score - baseline.score) / baseline.score * 100.0, 1)
+
+    assumptions = [
+        f"Bounded enumeration: {len(candidates)} candidates "
+        f"({len(inp.fish_palette)} fish × crop-mix allocations in 1/{_ALLOC_STEPS} steps).",
+        "Water budget is the binding feasibility constraint (v1).",
+        "Yields and protein are seed coefficients — calibrate before quoting outcomes.",
+    ]
+    if filtered_out:
+        assumptions.append(
+            f"Crops filtered by temperature band at {inp.temperature_c} °C: "
+            f"{', '.join(sorted(filtered_out))}."
+        )
 
     return OptimizeResult(
         objective=inp.objective,
@@ -193,10 +237,5 @@ def optimize(inp: OptimizeInput, overrides: dict | None = None) -> OptimizeResul
         baseline=baseline,
         improvement_vs_baseline_pct=improvement,
         not_modeled=list(_NOT_MODELED),
-        assumptions=[
-            f"Bounded enumeration: {len(candidates)} candidates "
-            f"({len(inp.fish_palette)} fish × crop-mix allocations in 1/{_ALLOC_STEPS} steps).",
-            "Water budget is the binding feasibility constraint (v1).",
-            "Yields and protein are seed coefficients — calibrate before quoting outcomes.",
-        ],
+        assumptions=assumptions,
     )
